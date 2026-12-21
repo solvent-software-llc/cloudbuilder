@@ -225,7 +225,13 @@ rather than re-parsing the YAML with `yq` — to pick the stack name/region and
 the target environment's domain, failing fast if no environment
 declares that branch. It then runs `cdk deploy` with `--outputs-file`, and
 does a two-pass S3 sync (immutable assets first, no `--delete`; then
-everything else, with `--delete`, into the environment's own bucket) plus a CloudFront invalidation. One workflow file covers every
+everything else, with `--delete`, into the environment's own bucket), a
+prune of `_app/immutable/` objects that are both absent from the current
+build and over 30 days old, plus a CloudFront invalidation. Don't put an
+age-based expiration lifecycle rule back on `_app/immutable/`: unchanged
+hashed assets keep their names across builds, so such a rule deletes assets
+the live HTML still references on any site that goes that long without a
+deploy. One workflow file covers every
 environment now — a client repo no longer needs a separate `preview.yml`
 wrapper with a hardcoded `deploy-target: preview`; adding a new environment
 is a `client.yaml` edit, not a new workflow.

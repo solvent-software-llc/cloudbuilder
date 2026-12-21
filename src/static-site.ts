@@ -46,12 +46,12 @@ export class StaticSite extends cdk.Stack {
             removalPolicy: cdk.RemovalPolicy.RETAIN,
             versioned: true,
             blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+            // No expiration on _app/immutable/: an age-based rule would also
+            // delete the assets the live HTML still references once a site
+            // goes that long without a deploy. static-site-deploy.yml prunes
+            // old builds' assets instead, and they then age out below as
+            // noncurrent versions.
             lifecycleRules: [
-                {
-                    id: "ExpireImmutableAssets",
-                    prefix: "_app/immutable/",
-                    expiration: cdk.Duration.days(30),
-                },
                 {
                     id: "ExpireNoncurrentVersions",
                     noncurrentVersionExpiration: cdk.Duration.days(30),
