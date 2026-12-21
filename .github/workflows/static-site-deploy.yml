@@ -129,16 +129,24 @@ jobs:
             --cache-control 'public,max-age=31536000,immutable'
 
       # Stable filenames must revalidate on every visit. --delete here so the bucket
-      # mirrors the build exactly. Scoped to the prefix so one environment's --delete
-      # never touches another's objects in the shared bucket.
+      # mirrors the build exactly. A subdomain environment's sync is scoped by its
+      # own prefix. Production's is the bucket root, which also holds every other
+      # environment's <subdomain>/ prefix, so those are excluded explicitly:
+      # without that, --delete wipes them on every production deploy.
       - name: Sync unversioned files
         env:
           BUCKET: ${{ steps.stack.outputs.bucket }}
           PREFIX: ${{ steps.env.outputs.prefix }}
+          OTHER_PREFIXES: ${{ steps.env.outputs.other-prefixes }}
         run: |
+          EXCLUDES=()
+          for other in $OTHER_PREFIXES; do
+            EXCLUDES+=(--exclude "${other}*")
+          done
           aws s3 sync ./build "s3://$BUCKET/$PREFIX" \
             --delete \
             --exclude '_app/immutable/*' \
+            "${EXCLUDES[@]}" \
             --exclude '*.DS_Store' \
             --cache-control 'public,max-age=0,must-revalidate'
 
