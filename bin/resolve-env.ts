@@ -37,6 +37,16 @@ const outputs = {
     region: config.aws.region,
     environment: environment.name,
     prefix,
+    // Production syncs to the bucket root with --delete, so it must leave
+    // every other environment's <subdomain>/ prefix alone. Space-separated
+    // (subdomains are DNS labels); empty for any subdomain environment,
+    // whose own prefix already scopes its sync.
+    "other-prefixes": environment.subdomain
+        ? ""
+        : config.environments
+              .filter((e) => e.subdomain)
+              .map((e) => `${e.subdomain}/`)
+              .join(" "),
     "target-domain": targetDomain,
 };
 
