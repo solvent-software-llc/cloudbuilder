@@ -169,14 +169,19 @@ jobs:
             [ -e "./build/${key#"$PREFIX"}" ] || printf '%s\n' "$key" >> "$RUNNER_TEMP/prune-keys"
           done < "$RUNNER_TEMP/old-keys"
           COUNT=$(wc -l < "$RUNNER_TEMP/prune-keys")
-          # delete-objects takes at most 1000 keys per call.
-          split -l 1000 "$RUNNER_TEMP/prune-keys" "$RUNNER_TEMP/prune-batch-"
-          for batch in "$RUNNER_TEMP"/prune-batch-*; do
-            [ -e "$batch" ] || continue
-            jq -R -s -c '{Objects: (split("\n") | map(select(. != "")) | map({Key: .})), Quiet: true}' \
-              "$batch" > "$batch.json"
-            aws s3api delete-objects --bucket "$BUCKET" --delete "file://$batch.json" >/dev/null
-          done
+          # Batched in jq, at most 1000 keys per delete-objects call (its
+          # limit), and no call at all when there's nothing to prune: S3
+          # rejects an empty Objects list as MalformedXML. Not `split`: on
+          # ubuntu-26.04 runners it's uutils coreutils, whose split writes an
+          # empty output file for empty input.
+          jq -R -s -c '
+            split("\n") | map(select(. != "")) as $keys
+            | range(0; $keys | length; 1000) as $i
+            | {Objects: ($keys[$i:$i + 1000] | map({Key: .})), Quiet: true}
+          ' "$RUNNER_TEMP/prune-keys" > "$RUNNER_TEMP/prune-batches"
+          while IFS= read -r batch; do
+            aws s3api delete-objects --bucket "$BUCKET" --delete "$batch" >/dev/null </dev/null
+          done < "$RUNNER_TEMP/prune-batches"
           echo "Pruned $COUNT old immutable asset(s) under ${PREFIX}_app/immutable/"
 
       - name: Invalidate CloudFront
