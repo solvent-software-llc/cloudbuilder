@@ -142,6 +142,43 @@ jobs:
             --exclude '*.DS_Store' \
             --cache-control 'public,max-age=0,must-revalidate'
 
+      # Old builds' hashed assets, pruned only once they're both missing from
+      # this build and more than 30 days old, so a browser still running an
+      # older page can lazy-load its chunks for a while. The bucket has no
+      # age-based expiration on this prefix: that would also delete the
+      # current build's assets on a site that goes 30 days without a deploy.
+      # Listing under ${PREFIX}_app/immutable/ keeps this to the environment
+      # being deployed: production's prefix is empty, and its listing can't
+      # match another environment's <subdomain>/ keys. Deleted objects become
+      # noncurrent versions, which ExpireNoncurrentVersions removes 30 days
+      # later.
+      - name: Prune old immutable assets
+        env:
+          BUCKET: ${{ steps.stack.outputs.bucket }}
+          PREFIX: ${{ steps.env.outputs.prefix }}
+        run: |
+          # Compared in jq on the first 19 characters (to the second), since
+          # the CLI prints LastModified with a +00:00 offset.
+          CUTOFF=$(date -u -d '30 days ago' +%Y-%m-%dT%H:%M:%S)
+          aws s3api list-objects-v2 --bucket "$BUCKET" --prefix "${PREFIX}_app/immutable/" --output json \
+            | jq -r --arg cutoff "$CUTOFF" \
+              '(.Contents // [])[] | select(.LastModified[0:19] < $cutoff) | .Key' \
+            > "$RUNNER_TEMP/old-keys"
+          : > "$RUNNER_TEMP/prune-keys"
+          while IFS= read -r key; do
+            [ -e "./build/${key#"$PREFIX"}" ] || printf '%s\n' "$key" >> "$RUNNER_TEMP/prune-keys"
+          done < "$RUNNER_TEMP/old-keys"
+          COUNT=$(wc -l < "$RUNNER_TEMP/prune-keys")
+          # delete-objects takes at most 1000 keys per call.
+          split -l 1000 "$RUNNER_TEMP/prune-keys" "$RUNNER_TEMP/prune-batch-"
+          for batch in "$RUNNER_TEMP"/prune-batch-*; do
+            [ -e "$batch" ] || continue
+            jq -R -s -c '{Objects: (split("\n") | map(select(. != "")) | map({Key: .})), Quiet: true}' \
+              "$batch" > "$batch.json"
+            aws s3api delete-objects --bucket "$BUCKET" --delete "file://$batch.json" >/dev/null
+          done
+          echo "Pruned $COUNT old immutable asset(s) under ${PREFIX}_app/immutable/"
+
       - name: Invalidate CloudFront
         env:
           DIST: ${{ steps.stack.outputs.dist }}
