@@ -70,6 +70,11 @@ export interface Config {
     // API repo's client.yaml shares slug/domain/environments but has no site.
     site?: {
         publicEnv: Record<string, string>;
+        // Patterns (JavaScript regular expressions, matched against the whole
+        // path) for a single-page app's parameterised routes. Matching
+        // extensionless paths are served the SPA shell (/404.html) with a 200
+        // instead of a 404. Unset for sites without client-side routes.
+        spaRoutes?: string[];
     };
     // Build/runtime settings shared by every environment's API stack. The
     // deploy workflow builds one binary from these and every environment runs it.
@@ -355,6 +360,44 @@ function parseAddressList(raw: unknown, where: string): string[] {
         addresses.add(address.toLowerCase());
     }
     return [...addresses];
+}
+
+// Each pattern ends up inside a CloudFront Function (cloudfront-js-1.0), so
+// it's kept to what that runtime and Node agree on: a plain pattern, no flags,
+// anchored to a whole path.
+function parseSpaRoutes(raw: unknown): string[] | undefined {
+    if (raw === undefined) return undefined;
+    if (!Array.isArray(raw) || raw.length === 0) {
+        throw new Error(`client.yaml: site.spa_routes must be a non-empty list of patterns like "^/movies/[^/]+$"`);
+    }
+    const seen = new Set<string>();
+    return raw.map((pattern) => {
+        if (typeof pattern !== "string") {
+            throw new Error(`client.yaml: site.spa_routes entry ${JSON.stringify(pattern)} must be a string`);
+        }
+        if (!pattern.startsWith("^/") || !pattern.endsWith("$")) {
+            throw new Error(
+                `client.yaml: site.spa_routes entry "${pattern}" must match a whole path: start with ^/ and end with $`,
+            );
+        }
+        // Lookbehind and named groups postdate the ES5.1 regex syntax
+        // cloudfront-js-1.0 is built around.
+        if (pattern.includes("(?<")) {
+            throw new Error(
+                `client.yaml: site.spa_routes entry "${pattern}" uses lookbehind or a named group, which CloudFront Functions may not support`,
+            );
+        }
+        try {
+            new RegExp(pattern);
+        } catch (error) {
+            throw new Error(`client.yaml: site.spa_routes entry "${pattern}" is not a valid pattern: ${(error as Error).message}`);
+        }
+        if (seen.has(pattern)) {
+            throw new Error(`client.yaml: site.spa_routes entry "${pattern}" is listed twice`);
+        }
+        seen.add(pattern);
+        return pattern;
+    });
 }
 
 function parsePercent(raw: unknown, where: string): number {
@@ -796,6 +839,8 @@ export function load(path: string): Config {
             publicEnv[k] = String(v);
         }
         site = { publicEnv };
+        const spaRoutes = parseSpaRoutes(rawSite.spa_routes);
+        if (spaRoutes) site.spaRoutes = spaRoutes;
     }
 
     return {

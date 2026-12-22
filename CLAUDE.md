@@ -196,8 +196,10 @@ described above (stray domains/SANs/aliases, invalid stack names) before
 ever running `cdk deploy` or `cdk diff` against a real account — diff the
 synthesized template's `Aliases`, `SubjectAlternativeNames`, and Route53
 `Name` fields against what you expect. `npm test` only covers `config.ts`'s
-YAML parsing (`config.test.ts`) — there's no test coverage of what
-`static-site.ts` actually synthesizes, which is exactly how the `www`/
+YAML parsing (`config.test.ts`) and the URL-rewrite function's code, run in
+Node (`url-rewrite.test.ts`; Node isn't the cloudfront-js-1.0 runtime, so
+`aws cloudfront test-function` is the real check) — there's no test coverage
+of what `static-site.ts` actually synthesizes, which is exactly how the `www`/
 subdomain bug above went unnoticed. Prefer a synth-and-grep check like this
 over just reading the construct code when changing `static-site.ts`.
 

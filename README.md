@@ -62,6 +62,7 @@ stack rather than creating a new one.
 | `site.stack_name`       | no       | Production's CloudFormation stack name. Defaults to `<slug>-site`.          |
 | `site.bucket_name`      | no       | Production's S3 bucket name. Defaults to `<domain>-site` — which contains dots, so always set this explicitly (see CLAUDE.md). |
 | `site.public_env`       | no       | Map of `PUBLIC_`-prefixed build-time env vars (e.g. for SvelteKit).         |
+| `site.spa_routes`       | no       | For a single-page app: patterns (JavaScript regular expressions, `^/` to `$`, no lookbehind or named groups) for its parameterised routes, e.g. `"^/movies/[^/]+$"`. Matching extensionless paths are served the app's shell, `/404.html`, **with a 200**, so search engines and link previews don't see a 404. Every other missing path still gets a real 404. See "Request flow". |
 | `api`                   | no       | Go API settings. **API stacks are synthesized only if this block is present** — normally only in the API repo's `client.yaml`. Each enabled environment gets an API at `api.<environment domain>`. |
 | `api.module`            | yes*     | Directory containing `go.mod`, relative to the repo root. Required if `api` is set. |
 | `api.main`              | no       | Package to build, relative to `api.module`. Defaults to `./cmd/lambda`.     |
@@ -104,14 +105,22 @@ Each environment has its own stack, bucket, and CloudFront distribution, so
 a request only ever touches that environment's resources:
 
 1. **Viewer request → `UrlRewriteFunction`** (CloudFront Function,
-   `viewer-request`). Appends `index.html` to a trailing-slash URI or
-   `.html` to an extensionless one (`/about` → `/about.html`).
+   `viewer-request`, code in `src/url-rewrite.ts`). Appends `index.html` to a
+   trailing-slash URI or `.html` to an extensionless one (`/about` →
+   `/about.html`). With `site.spa_routes`, an extensionless URI matching one
+   becomes `/404.html` instead: a client-side route (`/movies/603-the-matrix`)
+   has no file of its own, and fetched as an ordinary object the shell comes
+   back with a 200. Every such route shares that one cache entry, which the
+   deploy's invalidation already covers. Paths with a dot never match, so a
+   broad pattern can't serve HTML in place of an asset. Without
+   `spa_routes` the function's code is unchanged from before the option
+   existed, so adding it didn't touch other clients' distributions.
 2. **Cache lookup** (`CachePolicy.CACHING_OPTIMIZED`). A miss forwards to
    the origin.
 3. **S3 origin (via OAC).** Found → 200. Not found → S3 returns 403
    (`BlockPublicAccess.BLOCK_ALL` + OAC).
 4. **Error response.** The distribution's `errorResponses` map 403 and 404
-   to `/404.html`, returned as a real 404. That internal fetch skips
+   to `/404.html`, returned as a real 404 (a SPA route never gets here). That internal fetch skips
    `UrlRewriteFunction`, which is fine: every environment's `404.html` sits
    at its own bucket's root.
 
