@@ -116,6 +116,29 @@ describe("load", () => {
     });
 });
 
+describe("load: site.spa_routes", () => {
+    it("parses the patterns, in order", () => {
+        const config = load(fixture("site-spa-routes"));
+        expect(config.site).toStrictEqual({
+            publicEnv: {},
+            spaRoutes: ["^/movies/[^/]+$", "^/u/[a-z0-9_]+$"],
+        });
+    });
+    it("leaves spaRoutes unset without the key", () => {
+        expect(load(fixture("site-defaults")).site).not.toHaveProperty("spaRoutes");
+    });
+    it.each([
+        ["site-spa-routes-not-list", "must be a non-empty list"],
+        ["site-spa-routes-empty", "must be a non-empty list"],
+        ["site-spa-routes-unanchored", "must match a whole path"],
+        ["site-spa-routes-invalid", "is not a valid pattern"],
+        ["site-spa-routes-named-group", "lookbehind or a named group"],
+        ["site-spa-routes-duplicate", "is listed twice"],
+    ])("rejects %s", (name, message) => {
+        expect(() => load(fixture(name))).toThrow(message);
+    });
+});
+
 describe("load: api", () => {
     it("parses the api block with defaults and per-environment overrides", () => {
         const config = load(fixture("api"));

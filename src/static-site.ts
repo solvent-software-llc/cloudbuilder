@@ -7,6 +7,7 @@ import * as acm from "aws-cdk-lib/aws-certificatemanager";
 import * as route53 from "aws-cdk-lib/aws-route53";
 import * as targets from "aws-cdk-lib/aws-route53-targets";
 import { Config, Environment } from "./config";
+import { urlRewriteCode } from "./url-rewrite";
 
 export interface StaticSiteProps extends cdk.StackProps {
     config: Config;
@@ -83,21 +84,7 @@ export class StaticSite extends cdk.Stack {
         const rewriteFn = new cloudfront.Function(this, "UrlRewriteFunction", {
             functionName: `${namePrefix}-url-rewrite`,
             comment: "Rewrites clean URLs to .html",
-            code: cloudfront.FunctionCode.fromInline(`
-                function handler(event) {
-                    var request = event.request;
-                    var uri = request.uri;
-
-                    if (uri.endsWith('/')) {
-                        uri += 'index.html'
-                    } else if (!uri.includes('.')) {
-                        uri += '.html';
-                    }
-
-                    request.uri = uri;
-                    return request;
-                }
-            `),
+            code: cloudfront.FunctionCode.fromInline(urlRewriteCode(config.site?.spaRoutes)),
         });
 
         const distribution = new cloudfront.Distribution(
