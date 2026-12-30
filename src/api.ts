@@ -315,7 +315,9 @@ export class Api extends cdk.Stack {
         });
         const maintenanceFn = new lambda.Function(this, "MaintenanceFunction", {
             description: `${config.slug} ${environment.name} API maintenance response`,
-            runtime: lambda.Runtime.NODEJS_22_X,
+            // By name: Runtime.NODEJS_26_X needs a newer aws-cdk-lib than the
+            // one this repo locks.
+            runtime: new lambda.Runtime("nodejs26.x", lambda.RuntimeFamily.NODEJS),
             architecture: lambda.Architecture.ARM_64,
             handler: "index.handler",
             code: lambda.Code.fromAsset(MAINTENANCE_DIR),
