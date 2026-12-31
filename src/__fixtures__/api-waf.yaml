@@ -1,0 +1,50 @@
+slug: solvent-software
+domain: "solventsoftware.com"
+aws:
+  region: us-east-1
+  hosted_zone_id: HS1234
+api:
+  module: api
+  waf:
+    mode: enforce
+    managed: [ip-reputation, anonymous-ip, known-bad-inputs]
+    rate_limits:
+      - name: auth
+        routes: [POST /v1/Auth/*, /v1/login]
+        limit: 20
+        window: 5m
+      - name: all
+        limit: 1000
+        window: 10m
+    challenge:
+      routes: [POST /v1/auth/Register]
+      immunity: 10m
+    account_creation:
+      route: POST /v1/auth/Register
+      fields:
+        email: /email
+        password: /password
+    logs:
+      keep: 90d
+      only: [block, challenge]
+    alarms:
+      notify: [Ops@example.com]
+environments:
+  - name: production
+    branch: main
+  - name: preview
+    subdomain: preview
+    branch: dev
+    api:
+      waf:
+        mode: count
+        rate_limits:
+          - name: all
+            limit: 10
+            window: 1m
+        challenge:
+          routes: [POST /v1/auth/register]
+        account_creation:
+          route: POST /v1/auth/register
+          fields: { email: /user/email, password: /user/password }
+        logs: { only: all }

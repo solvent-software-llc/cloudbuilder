@@ -135,6 +135,25 @@ bootstrap template), trusts the whole account, and the GitHub deploy role
 may assume it (`AssumeCdkBootstrapRoles`). The same applies to every
 per-stack CloudFormation scoping in that role; see the next section.
 
+**`api.waf` locks the API's route last, on purpose.** `src/api-waf.ts` puts
+CloudFront and WAF in front of the API and an authorizer on `$default` that
+refuses requests without CloudFront's `x-origin-verify` header. If the route
+changed before DNS moved, everyone still on the old answer would get 401s. So
+the route depends on `DnsWait`, a trigger that sleeps two minutes after the
+Route53 records change (alias TTL is 60s). Don't drop that dependency as
+redundant. Other details that look odd but matter:
+- API Gateway caches the authorizer's *refusals* for an hour too, so it
+  re-reads the secret on a mismatch, and the rotation script stores a new
+  value as `AWSPENDING` before CloudFront sends it. The script's pauses must
+  stay longer than the cache times in `assets/api-origin-authorizer/index.mjs`.
+- Rate limit rules only add a label; separate rules after them send the 429.
+  A WAF response's headers are fixed per rule, and browsers need their exact
+  origin echoed, so there's one blocking rule per site origin.
+- `challenge` requires `account_creation` because AWS documents the browser
+  script (`challenge.js`) only for web ACLs with ACFP, ATP or targeted Bot
+  Control. Without it a single-page app can never get a token.
+- Route and rate limit rules exclude `OPTIONS`; preflights can't carry tokens.
+
 **`bin/cloudbuilder.mjs` (the npx command) has three easy-to-break
 details.** It's what `npx --allow-git=root github:solvent-software-llc/
 cloudbuilder#<ref>` runs.

@@ -48,7 +48,9 @@ permissions:
 jobs:
   deploy:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # Room for a 10-minute migration plus, on the deploy that turns api.waf on,
+    # a new CloudFront distribution and the wait for DNS to move to it.
+    timeout-minutes: 30
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
