@@ -32,6 +32,9 @@ export interface Environment {
         // instances (and their database connections) at once. Unset means
         // the function shares the account's unreserved pool.
         maxConcurrency?: number;
+        // CloudFront and AWS WAF in front of the API (src/api-waf.ts). Unset
+        // means neither. See README's "Web application firewall".
+        waf?: ApiWaf;
     };
     // Present iff the config has a top-level `database:` block and this
     // environment has an API and doesn't opt out with `database.enabled:
@@ -55,6 +58,58 @@ export interface ApiThrottle {
     // Requests absorbed at once above the rate.
     burst: number;
 }
+
+// A method and path a WAF rule applies to, from "[METHOD ]/path[/*]".
+export interface WafRoute {
+    // Unset means every method except OPTIONS: limiting or challenging a CORS
+    // preflight breaks the browser call behind it.
+    method?: string;
+    // Lowercase, since rules match the lowercased path. For a prefix route
+    // it's what precedes the "*", with its trailing slash.
+    path: string;
+    prefix: boolean;
+}
+
+export type WafLogAction = "block" | "challenge" | "count";
+
+export interface ApiWaf {
+    // count: rules only count and label what they match. enforce: they act.
+    mode: "count" | "enforce";
+    // Short names; keys of WAF_MANAGED_GROUPS.
+    managed: WafManagedGroup[];
+    rateLimits: {
+        name: string;
+        // Empty means every route.
+        routes: WafRoute[];
+        limit: number;
+        windowSeconds: number;
+    }[];
+    challenge?: {
+        routes: WafRoute[];
+        immunitySeconds: number;
+        tokenDomains: string[];
+    };
+    accountCreation?: {
+        // Exactly as written: AWS's rule group takes the path as is.
+        path: string;
+        route: WafRoute;
+        // JSON pointers into the request body.
+        fields: { email: string; password: string };
+    };
+    logs?: {
+        keepDays: number;
+        only: WafLogAction[] | "all";
+    };
+    alarms?: { notify: string[] };
+}
+
+// AWS managed rule groups with no charge beyond WAF's base request fee.
+export const WAF_MANAGED_GROUPS = {
+    "ip-reputation": "AWSManagedRulesAmazonIpReputationList",
+    "anonymous-ip": "AWSManagedRulesAnonymousIpList",
+    "known-bad-inputs": "AWSManagedRulesKnownBadInputsRuleSet",
+} as const;
+export type WafManagedGroup = keyof typeof WAF_MANAGED_GROUPS;
 
 export interface Config {
     slug: string;
@@ -188,6 +243,22 @@ const DEFAULT_ALARM_PERCENT = { bounce: 2.5, complaint: 0.05 };
 const MIN_STORAGE_GB = 20;
 const MAX_STORAGE_GB = 65536;
 
+// API Gateway and CloudFront both accept these. OPTIONS is left out on
+// purpose; see WafRoute.
+const WAF_METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
+const WAF_WINDOWS: Record<string, number> = { "1m": 60, "2m": 120, "5m": 300, "10m": 600 };
+const WAF_LOG_ACTIONS: WafLogAction[] = ["block", "challenge", "count"];
+// The longest string a WAF byte match takes.
+const WAF_PATH_MAX = 200;
+// WAF's limits for a rate-based rule and for a challenge's immunity time.
+const WAF_RATE_LIMIT = { min: 10, max: 2_000_000_000 };
+const WAF_IMMUNITY_SECONDS = { min: 300, max: 259_200 };
+// Retention periods CloudWatch Logs accepts.
+const LOG_RETENTION_DAYS = [
+    1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653,
+];
+const DOMAIN_RE = /^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$/;
+
 type DatabaseSettings = Omit<NonNullable<Environment["database"]>, "stackName">;
 
 // Parses one level of database settings (top-level or per-environment),
@@ -285,6 +356,226 @@ function parseMaxConcurrency(raw: unknown, where: string): number | undefined {
         throw new Error(`client.yaml: ${where} must be a whole number of instances, at least 1`);
     }
     return raw;
+}
+
+function parseMapping(raw: unknown, where: string, keys: string[]): Record<string, unknown> {
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+        throw new Error(`client.yaml: ${where} must be a mapping`);
+    }
+    // A misspelled key here would silently leave a protection off.
+    for (const key of Object.keys(raw)) {
+        if (!keys.includes(key)) {
+            throw new Error(`client.yaml: ${where} has an unknown key "${key}" (known: ${keys.join(", ")})`);
+        }
+    }
+    return raw as Record<string, unknown>;
+}
+
+function parseNonEmptyList(raw: unknown, where: string): unknown[] {
+    if (!Array.isArray(raw) || raw.length === 0) {
+        throw new Error(`client.yaml: ${where} must be a non-empty list`);
+    }
+    return raw;
+}
+
+// Parses a duration like "90s", "5m", "1h" or "30d" into seconds.
+function parseDuration(raw: unknown, where: string): number {
+    const match = typeof raw === "string" ? /^([1-9][0-9]*)([smhd])$/.exec(raw) : null;
+    if (!match) {
+        throw new Error(`client.yaml: ${where} must be a duration like 5m, 1h or 30d`);
+    }
+    return Number(match[1]) * { s: 1, m: 60, h: 3600, d: 86400 }[match[2] as "s" | "m" | "h" | "d"];
+}
+
+function parseWafRoute(raw: unknown, where: string): WafRoute & { rawPath: string } {
+    const match = typeof raw === "string" ? /^(?:([A-Za-z]+) )?(\/\S*)$/.exec(raw) : null;
+    if (!match) {
+        throw new Error(`client.yaml: ${where} ${JSON.stringify(raw)} must look like "POST /v1/login" or "/v1/auth/*"`);
+    }
+    const [, method, rawPath] = match;
+    if (method === "OPTIONS") {
+        throw new Error(
+            `client.yaml: ${where} "${raw}" can't be an OPTIONS route: acting on CORS preflights breaks the browser calls behind them`,
+        );
+    }
+    if (method !== undefined && !WAF_METHODS.includes(method)) {
+        throw new Error(`client.yaml: ${where} "${raw}" must use one of ${WAF_METHODS.join(", ")}, or no method`);
+    }
+    const prefix = rawPath.endsWith("/*");
+    const path = prefix ? rawPath.slice(0, -1) : rawPath;
+    // Rules see the decoded, normalized path without its query string, so a
+    // route containing any of these could never match.
+    if (/[*?#%{}]/.test(path) || path.includes("//") || path.split("/").some((part) => part === "." || part === "..")) {
+        throw new Error(
+            `client.yaml: ${where} "${raw}" must be a plain path; the only wildcard is a trailing /*`,
+        );
+    }
+    if (Buffer.byteLength(path) > WAF_PATH_MAX) {
+        throw new Error(`client.yaml: ${where} "${raw}" is longer than ${WAF_PATH_MAX} bytes`);
+    }
+    return { ...(method && { method }), path: path.toLowerCase(), prefix, rawPath };
+}
+
+function parseWafRoutes(raw: unknown, where: string): WafRoute[] {
+    return parseNonEmptyList(raw, where).map((entry) => {
+        const { rawPath: _, ...route } = parseWafRoute(entry, `${where} entry`);
+        return route;
+    });
+}
+
+// Parses an optional `waf` mapping. `siteDomain` is the default token domain:
+// it also covers every host under it, so www.<domain> and api.<domain>.
+function parseWaf(raw: unknown, where: string, siteDomain: string): ApiWaf | undefined {
+    if (raw === undefined) return undefined;
+    const waf = parseMapping(raw, where, [
+        "mode", "managed", "rate_limits", "challenge", "account_creation", "logs", "alarms",
+    ]);
+    if (waf.mode !== "count" && waf.mode !== "enforce") {
+        throw new Error(`client.yaml: ${where}.mode must be count or enforce`);
+    }
+
+    const managed: WafManagedGroup[] = [];
+    if (waf.managed !== undefined) {
+        for (const name of parseNonEmptyList(waf.managed, `${where}.managed`)) {
+            if (typeof name !== "string" || !Object.hasOwn(WAF_MANAGED_GROUPS, name)) {
+                throw new Error(
+                    `client.yaml: ${where}.managed entry ${JSON.stringify(name)} must be one of ${Object.keys(WAF_MANAGED_GROUPS).join(", ")}`,
+                );
+            }
+            if (managed.includes(name as WafManagedGroup)) {
+                throw new Error(`client.yaml: ${where}.managed lists "${name}" more than once`);
+            }
+            managed.push(name as WafManagedGroup);
+        }
+    }
+
+    const rateLimits: ApiWaf["rateLimits"] = [];
+    if (waf.rate_limits !== undefined) {
+        for (const [i, entry] of parseNonEmptyList(waf.rate_limits, `${where}.rate_limits`).entries()) {
+            const at = `${where}.rate_limits[${i}]`;
+            const { name, routes, limit, window } = parseMapping(entry, at, ["name", "routes", "limit", "window"]);
+            // Part of the rule's name and its CloudWatch metric.
+            if (typeof name !== "string" || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(name)) {
+                throw new Error(`client.yaml: ${at}.name must be lowercase letters, digits and hyphens, at most 64`);
+            }
+            if (rateLimits.some((other) => other.name === name)) {
+                throw new Error(`client.yaml: ${where}.rate_limits uses the name "${name}" more than once`);
+            }
+            if (
+                typeof limit !== "number" || !Number.isInteger(limit) ||
+                limit < WAF_RATE_LIMIT.min || limit > WAF_RATE_LIMIT.max
+            ) {
+                throw new Error(`client.yaml: ${at}.limit must be a whole number of requests, at least ${WAF_RATE_LIMIT.min}`);
+            }
+            if (typeof window !== "string" || !Object.hasOwn(WAF_WINDOWS, window)) {
+                throw new Error(`client.yaml: ${at}.window must be one of ${Object.keys(WAF_WINDOWS).join(", ")}`);
+            }
+            rateLimits.push({
+                name,
+                routes: routes === undefined ? [] : parseWafRoutes(routes, `${at}.routes`),
+                limit,
+                windowSeconds: WAF_WINDOWS[window],
+            });
+        }
+    }
+
+    let accountCreation: ApiWaf["accountCreation"];
+    if (waf.account_creation !== undefined) {
+        const at = `${where}.account_creation`;
+        const { route: rawRoute, fields: rawFields } = parseMapping(waf.account_creation, at, ["route", "fields"]);
+        const { rawPath, ...route } = parseWafRoute(rawRoute, `${at}.route`);
+        if (route.method !== "POST" || route.prefix) {
+            throw new Error(`client.yaml: ${at}.route must be a single POST route, like "POST /v1/register"`);
+        }
+        const fields = parseMapping(rawFields, `${at}.fields`, ["email", "password"]);
+        for (const key of ["email", "password"]) {
+            const pointer = fields[key];
+            if (typeof pointer !== "string" || !/^(\/[^/\s]+)+$/.test(pointer)) {
+                throw new Error(`client.yaml: ${at}.fields.${key} must be a JSON pointer into the request body, like "/${key}"`);
+            }
+        }
+        accountCreation = {
+            path: rawPath,
+            route,
+            fields: { email: fields.email as string, password: fields.password as string },
+        };
+    }
+
+    let challenge: ApiWaf["challenge"];
+    if (waf.challenge !== undefined) {
+        const at = `${where}.challenge`;
+        const { routes, immunity, token_domains: rawDomains } = parseMapping(waf.challenge, at, [
+            "routes", "immunity", "token_domains",
+        ]);
+        // AWS only serves the browser script that gets a token (challenge.js)
+        // for web ACLs with a rule group like this one. Without it, a
+        // single-page app has no way to pass the challenge.
+        if (!accountCreation) {
+            throw new Error(
+                `client.yaml: ${at} requires ${where}.account_creation: AWS only provides the browser challenge script to web ACLs that have it`,
+            );
+        }
+        const immunitySeconds = immunity === undefined ? 300 : parseDuration(immunity, `${at}.immunity`);
+        if (immunitySeconds < WAF_IMMUNITY_SECONDS.min || immunitySeconds > WAF_IMMUNITY_SECONDS.max) {
+            throw new Error(`client.yaml: ${at}.immunity must be from 5m to 3d`);
+        }
+        const tokenDomains =
+            rawDomains === undefined
+                ? [siteDomain.toLowerCase()]
+                : parseNonEmptyList(rawDomains, `${at}.token_domains`).map((domain) => {
+                      if (typeof domain !== "string" || !DOMAIN_RE.test(domain)) {
+                          throw new Error(`client.yaml: ${at}.token_domains entry ${JSON.stringify(domain)} must be a lowercase domain`);
+                      }
+                      return domain;
+                  });
+        challenge = { routes: parseWafRoutes(routes, `${at}.routes`), immunitySeconds, tokenDomains };
+    }
+    // Its checks rely on the token the challenge makes the browser get.
+    if (
+        accountCreation &&
+        !challenge?.routes.some(
+            ({ method, path, prefix }) =>
+                method === "POST" && !prefix && path === accountCreation.route.path,
+        )
+    ) {
+        throw new Error(
+            `client.yaml: ${where}.account_creation.route must also be listed in ${where}.challenge.routes`,
+        );
+    }
+
+    let logs: ApiWaf["logs"];
+    if (waf.logs !== undefined) {
+        const at = `${where}.logs`;
+        const { keep = "30d", only = WAF_LOG_ACTIONS } = parseMapping(waf.logs, at, ["keep", "only"]);
+        const keepDays = parseDuration(keep, `${at}.keep`) / 86400;
+        if (!LOG_RETENTION_DAYS.includes(keepDays)) {
+            throw new Error(`client.yaml: ${at}.keep must be a CloudWatch Logs retention: ${LOG_RETENTION_DAYS.join(", ")} days, e.g. 30d`);
+        }
+        if (only !== "all") {
+            for (const action of parseNonEmptyList(only, `${at}.only`)) {
+                if (!WAF_LOG_ACTIONS.includes(action as WafLogAction)) {
+                    throw new Error(`client.yaml: ${at}.only must be "all" or a list of ${WAF_LOG_ACTIONS.join(", ")}`);
+                }
+            }
+        }
+        logs = { keepDays, only: only === "all" ? "all" : [...new Set(only as WafLogAction[])] };
+    }
+
+    let alarms: ApiWaf["alarms"];
+    if (waf.alarms !== undefined) {
+        const { notify } = parseMapping(waf.alarms, `${where}.alarms`, ["notify"]);
+        alarms = { notify: parseAddressList(notify, `${where}.alarms.notify`) };
+    }
+
+    return {
+        mode: waf.mode,
+        managed,
+        rateLimits,
+        ...(challenge && { challenge }),
+        ...(accountCreation && { accountCreation }),
+        ...(logs && { logs }),
+        ...(alarms && { alarms }),
+    };
 }
 
 // Parses an optional `suppress: [bounce, complaint]` list.
@@ -632,6 +923,7 @@ export function load(path: string): Config {
             // Validated even when every environment overrides them.
             const defaultThrottle = parseThrottle(rawApi.throttle, "api.throttle");
             const defaultMaxConcurrency = parseMaxConcurrency(rawApi.max_concurrency, "api.max_concurrency");
+            const defaultWaf = parseWaf(rawApi.waf, "api.waf", domain);
             const rawEnvApi = env.api ?? {};
             if (rawEnvApi === null || typeof rawEnvApi !== "object") {
                 throw new Error(`client.yaml: environments[].api (environment "${env.name}") must be a mapping`);
@@ -672,6 +964,14 @@ export function load(path: string): Config {
                     rawEnvApi.max_concurrency !== undefined
                         ? parseMaxConcurrency(rawEnvApi.max_concurrency, `${where}.max_concurrency`)
                         : defaultMaxConcurrency;
+                const waf =
+                    rawEnvApi.waf !== undefined
+                        ? parseWaf(rawEnvApi.waf, `${where}.waf`, domain)
+                        : defaultWaf;
+                // CloudFront only takes web ACLs and certificates from there.
+                if (waf && raw.aws.region !== "us-east-1") {
+                    throw new Error(`client.yaml: api.waf requires aws.region us-east-1, not "${raw.aws.region}"`);
+                }
                 api = {
                     stackName,
                     domain: `api.${domain}`,
@@ -679,6 +979,7 @@ export function load(path: string): Config {
                     secrets,
                     ...(throttle && { throttle }),
                     ...(maxConcurrency !== undefined && { maxConcurrency }),
+                    ...(waf && { waf }),
                 };
             }
         }

@@ -47,7 +47,7 @@ describe("maintenance handler", () => {
             event("OPTIONS", {
                 origin: SITE,
                 "access-control-request-method": "POST",
-                "access-control-request-headers": "authorization,content-type",
+                "access-control-request-headers": "authorization,content-type,x-aws-waf-token",
             }),
         );
         expect(res.statusCode).toBe(204);
@@ -56,7 +56,7 @@ describe("maintenance handler", () => {
             "Access-Control-Allow-Origin": SITE,
             "Access-Control-Allow-Credentials": "true",
             "Access-Control-Allow-Methods": "POST",
-            "Access-Control-Allow-Headers": "authorization,content-type",
+            "Access-Control-Allow-Headers": "authorization,content-type,x-aws-waf-token",
         });
         expect(res.headers["Access-Control-Max-Age"]).toBeUndefined();
     });

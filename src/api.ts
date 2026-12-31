@@ -13,6 +13,7 @@ import * as route53 from "aws-cdk-lib/aws-route53";
 import * as targets from "aws-cdk-lib/aws-route53-targets";
 import { Config, DatabaseParameter, Environment } from "./config";
 import { APP_USER, DATABASE_NAME } from "./database";
+import { ApiWafFrontDoor } from "./api-waf";
 import { emailConfigurationSetArn, emailIdentityArn } from "./email";
 
 export interface ApiProps extends cdk.StackProps {
@@ -94,7 +95,8 @@ export class Api extends cdk.Stack {
             config.www && !environment.subdomain
                 ? [environment.domain, `www.${environment.domain}`]
                 : [environment.domain];
-        const allowedOrigins = siteHosts.map((host) => `https://${host}`).join(",");
+        const siteOrigins = siteHosts.map((host) => `https://${host}`);
+        const allowedOrigins = siteOrigins.join(",");
 
         // Secrets reach the function as parameter NAMES; it reads the values at
         // runtime through the Parameters and Secrets extension, so they never
@@ -355,22 +357,41 @@ export class Api extends cdk.Stack {
                 `integrations/${maintenanceIntegration.integrationId}`;
         }
 
+        // With api.waf, CloudFront and WAF sit in front of API Gateway. The
+        // records keep their ids either way, so turning it on or off updates
+        // them in place.
+        const frontDoor =
+            api.waf &&
+            new ApiWafFrontDoor(this, "Waf", {
+                description: `${config.slug} ${environment.name} API`,
+                displayName: config.name ?? config.slug,
+                waf: api.waf,
+                domain: api.domain,
+                certificate,
+                originDomain: domainName.regionalDomainName,
+                siteOrigins,
+            });
         const dnsTarget = route53.RecordTarget.fromAlias(
-            new targets.ApiGatewayv2DomainProperties(
-                domainName.regionalDomainName,
-                domainName.regionalHostedZoneId,
-            ),
+            frontDoor
+                ? new targets.CloudFrontTarget(frontDoor.distribution)
+                : new targets.ApiGatewayv2DomainProperties(
+                      domainName.regionalDomainName,
+                      domainName.regionalHostedZoneId,
+                  ),
         );
-        new route53.ARecord(this, "ApiRecord", {
+        const record = new route53.ARecord(this, "ApiRecord", {
             zone,
             recordName: api.domain,
             target: dnsTarget,
         });
-        new route53.AaaaRecord(this, "ApiRecordIpv6", {
+        const recordIpv6 = new route53.AaaaRecord(this, "ApiRecordIpv6", {
             zone,
             recordName: api.domain,
             target: dnsTarget,
         });
+
+        // Turns away requests that didn't come through CloudFront.
+        frontDoor?.requireOnRoute(httpApi, defaultRoute, [record, recordIpv6]);
 
         new cdk.CfnOutput(this, "ApiUrl", { value: `https://${api.domain}` });
         new cdk.CfnOutput(this, "FunctionName", { value: fn.functionName });

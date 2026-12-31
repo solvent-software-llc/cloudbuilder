@@ -22,3 +22,27 @@ github:
   org: solvent-software-llc
   repos:
     - example-site
+# An API repo's client.yaml has an api block instead of site. api.waf puts
+# CloudFront and AWS WAF in front of the API; see README's "Web application
+# firewall".
+# api:
+#   module: api
+#   throttle: { rate: 50, burst: 100 }
+#   waf:
+#     mode: count                 # then enforce
+#     managed: [ip-reputation, anonymous-ip, known-bad-inputs]
+#     rate_limits:                # per IP address
+#       - name: auth
+#         routes: [POST /v1/auth/*]
+#         limit: 20
+#         window: 5m
+#       - name: all
+#         limit: 1000
+#         window: 5m
+#     challenge:                  # requires account_creation
+#       routes: [POST /v1/auth/register]
+#     account_creation:           # AWS charges extra for this
+#       route: POST /v1/auth/register
+#       fields: { email: /email, password: /password }
+#     logs: { keep: 30d }
+#     alarms: { notify: [ops@example.com] }

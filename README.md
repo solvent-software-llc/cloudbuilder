@@ -11,9 +11,10 @@ A CDK app (`bin/app.ts`) that defines these kinds of stacks:
 - a per-environment API stack (`src/api.ts`) — a Go Lambda behind an API
   Gateway HTTP API at `api.<environment domain>`, with its own regional
   certificate and Route53 records, plus a maintenance function the route can
-  be switched to. Only synthesized when `client.yaml` has an `api:` block
-  (normally only the API repo's). See "Deploying an API" and "API maintenance
-  mode" below.
+  be switched to. With `api.waf`, CloudFront and AWS WAF sit in front of it.
+  Only synthesized when `client.yaml` has an `api:` block (normally only the
+  API repo's). See "Deploying an API", "Web application firewall" and "API
+  maintenance mode" below.
 - a per-environment database stack (`src/database.ts`) — a publicly
   reachable RDS Postgres instance in its own small VPC, for that
   environment's API. Only synthesized when `client.yaml` has a `database:`
@@ -76,6 +77,16 @@ stack rather than creating a new one.
 | `api.secrets`           | no       | Map of env var key → SSM `SecureString` parameter **name** (e.g. `/client/api/key`), never a value. The function receives the name as `<KEY>_PARAM` and reads the value at runtime. Its role may read exactly these parameters, one at a time (`ssm:GetParameter`) or several in one call (`ssm:GetParameters`). |
 | `api.throttle`          | no       | `{ rate, burst }`: API Gateway throttling for each environment's API, in requests per second (`rate`, may be fractional) and requests absorbed at once above it (`burst`, a whole number). Shared by every client; requests over it get a 429. Unset means only AWS's account-wide default applies. See "Limiting traffic". |
 | `api.max_concurrency`   | no       | Reserved concurrency for each environment's API function: the most instances (and so database connections) it can run at once. At least 1. Unset means it shares the account's pool. **Can't be set while the account is at Lambda's starting quota of 10.** See "Limiting traffic". |
+| `api.waf`               | no       | Puts CloudFront and AWS WAF in front of each environment's API. Unset means neither. Requires `aws.region: us-east-1`. See "Web application firewall" for this and every key below. |
+| `api.waf.mode`          | yes*     | `count` (rules only count what they match) or `enforce` (they block and challenge). Required if `api.waf` is set; start at `count`. |
+| `api.waf.managed`       | no       | List of AWS managed rule groups: `ip-reputation`, `anonymous-ip`, `known-bad-inputs`. |
+| `api.waf.rate_limits`   | no       | List of per-IP limits, `{ name, routes?, limit, window }`. `name` is unique (lowercase letters, digits, hyphens); `limit` is requests per window, at least 10; `window` is `1m`, `2m`, `5m` or `10m`. Without `routes` it covers every route. |
+| `api.waf.challenge.routes` | yes*  | Routes that need a token proving a real browser. Required if `api.waf.challenge` is set, which itself requires `api.waf.account_creation`. |
+| `api.waf.challenge.immunity` | no  | How long a token stays good, `5m` (the default) to `3d`.                    |
+| `api.waf.challenge.token_domains` | no | Domains whose pages may get tokens; each covers its subdomains. Defaults to the environment's domain, which covers its `www.` and `api.`. |
+| `api.waf.account_creation` | no    | `{ route, fields: { email, password } }`: AWS's paid signup-fraud checks, on that one `POST` route (also required in `challenge.routes`). Fields are JSON pointers into the request body, e.g. `/email`. |
+| `api.waf.logs`          | no       | Log requests WAF acted on, `{ keep?, only? }`. `keep` is a CloudWatch Logs retention in days (default `30d`). `only` lists `block`, `challenge` and/or `count` (default: all three), or is `all` for every request. |
+| `api.waf.alarms.notify` | no       | List of email addresses told when WAF blocks or challenges at least 100 requests in 5 minutes. |
 | `database`              | no       | Postgres settings. **Database stacks are synthesized only if this block is present** (use `database: {}` for all defaults). Every environment with an API gets its own RDS instance. Requires `api` with `api.migrate`. See "API database". |
 | `database.postgres_version` | no   | Major version only, e.g. `"18"` (the default); RDS picks and upgrades the minor version. |
 | `database.instance_class` | no     | RDS instance class. Defaults to `db.t4g.micro`.                             |
@@ -93,7 +104,7 @@ stack rather than creating a new one.
 | `email.dmarc`           | no       | Publish a `_dmarc.<domain>` TXT record (use `dmarc: {}` for policy `none` and no reports). Requires `domain` in `email.identities`. Fails to deploy over an existing `_dmarc` record. See "DMARC". |
 | `email.dmarc.policy`    | no       | `none` (default), `quarantine` or `reject`: what receivers do with mail from the domain that fails DMARC. |
 | `email.dmarc.reports`   | no       | List of addresses receivers send daily aggregate reports to (`rua`). Lowercased; can't contain `,` `;` or `!`. An address at another domain needs that domain's permission record; see "DMARC". |
-| `environments`          | yes      | List of `{ name, branch, subdomain?, site?: { stack_name?, bucket_name? }, api?: { enabled?, stack_name?, env?, secrets?, throttle?, max_concurrency? }, database?: { enabled?, stack_name?, postgres_version?, instance_class?, storage?, max_storage?, backup_retention? } }`. At most one entry may omit `subdomain`: that's the production/root site. Entries with a `subdomain` serve `<subdomain>.<domain>`. With `site` set, every environment gets its own stack, bucket, and CloudFront distribution; `environments[].site.stack_name`/`bucket_name` default to `site.stack_name`/`site.bucket_name` for production and `<slug>-<subdomain>-site` otherwise. With `api` set, `environments[].api` may set `enabled: false` (no API for that environment), `stack_name`, `env`/`secrets` (merged over `api.env`/`api.secrets`), and `throttle`/`max_concurrency` (replacing `api.throttle`/`api.max_concurrency`); no environment may use the `api` subdomain. With `database` set, `environments[].database` may set `enabled: false` (no database for that environment), `stack_name`, and any `database` setting (overriding it); it's an error on an environment without an API. Each `branch`, `subdomain`, stack name, and bucket name must be unique — `branch` is what a deploy workflow run resolves against to pick this environment, and what scopes the GitHub OIDC deploy role's trust policy. V1's `public_env`, `aws.stack_name`, and `aws.bucket_name` are rejected with a pointer to their new location. |
+| `environments`          | yes      | List of `{ name, branch, subdomain?, site?: { stack_name?, bucket_name? }, api?: { enabled?, stack_name?, env?, secrets?, throttle?, max_concurrency?, waf? }, database?: { enabled?, stack_name?, postgres_version?, instance_class?, storage?, max_storage?, backup_retention? } }`. At most one entry may omit `subdomain`: that's the production/root site. Entries with a `subdomain` serve `<subdomain>.<domain>`. With `site` set, every environment gets its own stack, bucket, and CloudFront distribution; `environments[].site.stack_name`/`bucket_name` default to `site.stack_name`/`site.bucket_name` for production and `<slug>-<subdomain>-site` otherwise. With `api` set, `environments[].api` may set `enabled: false` (no API for that environment), `stack_name`, `env`/`secrets` (merged over `api.env`/`api.secrets`), and `throttle`/`max_concurrency`/`waf` (each replacing its `api.*` counterpart whole); no environment may use the `api` subdomain. With `database` set, `environments[].database` may set `enabled: false` (no database for that environment), `stack_name`, and any `database` setting (overriding it); it's an error on an environment without an API. Each `branch`, `subdomain`, stack name, and bucket name must be unique — `branch` is what a deploy workflow run resolves against to pick this environment, and what scopes the GitHub OIDC deploy role's trust policy. V1's `public_env`, `aws.stack_name`, and `aws.bucket_name` are rejected with a pointer to their new location. |
 | `github.org`            | no*      | GitHub org/user the client's repos live under. Required if `github` is set. |
 | `github.repos`          | no       | List of repo names allowed to deploy this client's site. One `github-deploy-role-<slug>-<repo>` stack is synthesized per entry. Defaults to `[]`. |
 
@@ -132,6 +143,20 @@ which needed a host→prefix map, an `X-Env-Prefix` header, an
 > **Known limitation:** the ACM certificate is created in `aws.region`, but
 > CloudFront requires certificates to live in `us-east-1`. Until this is
 > fixed, set `aws.region: us-east-1` in every `client.yaml`.
+
+An API request goes straight to API Gateway at `api.<environment domain>` and
+on to the function. With `api.waf`, it goes through more:
+
+1. **CloudFront → WAF.** WAF blocks, challenges or lets the request through,
+   in the order listed in "Web application firewall".
+2. **CloudFront → API Gateway.** Nothing is cached, errors included. The
+   request is forwarded as the client sent it, `Host` and cookies included,
+   plus `CloudFront-Viewer-Address` and a secret `x-origin-verify` header.
+3. **API Gateway → `OriginAuthorizer`.** Requests without the right
+   `x-origin-verify` get refused, so nobody can skip WAF by calling API
+   Gateway's own hostname. The answer is cached for an hour, so this function
+   rarely runs.
+4. **`$default` route →** the API function, or the maintenance function.
 
 ## Running cloudbuilder from a client repo
 
@@ -316,8 +341,8 @@ retry".
 
 - It's one budget shared by **every client**, not a limit per caller: one
   abusive client can use it up and get everyone 429s. It's a backstop against
-  floods and runaway cost. Limits per account or per user belong in the app,
-  backed by the database.
+  floods and runaway cost. For limits per IP address, use `api.waf` (below);
+  limits per account or per user belong in the app, backed by the database.
 - It's stage-wide. Every request goes through the API's single `$default`
   route, so there's no per-route limit.
 - It also applies in maintenance mode.
@@ -346,6 +371,154 @@ requires at least 100 of the pool to stay unreserved:
   the same pool.
 - The CDK app synthesizes without AWS credentials, so it can't check the
   quota: a value too high for the account only fails at deploy time.
+
+### Web application firewall
+
+`api.waf` puts CloudFront and AWS WAF in front of the API. (WAF can't be
+attached to an HTTP API directly.)
+
+```yaml
+api:
+  waf:
+    mode: count            # then enforce, once the counts look right
+    managed: [ip-reputation, anonymous-ip, known-bad-inputs]
+    rate_limits:           # per IP address
+      - name: auth
+        routes: [POST /v1/auth/*]
+        limit: 20
+        window: 5m
+      - name: all
+        limit: 1000
+        window: 5m
+    challenge:             # needs a token from a real browser
+      routes: [POST /v1/auth/register]
+      immunity: 5m
+    account_creation:      # paid signup-fraud checks
+      route: POST /v1/auth/register
+      fields:
+        email: /email
+        password: /password
+    logs:
+      keep: 30d
+      only: [block, challenge, count]
+    alarms:
+      notify: [ops@example.com]
+```
+
+An environment's own `api.waf` replaces this whole block, so staging can stay
+at `count` while production enforces.
+
+**Rules** run in this order: managed groups, rate limits, challenge, account
+creation. The paid checks come last, so they're never charged for a request
+something cheaper blocked. Anything that passes is still subject to
+`api.throttle`.
+
+**Routes** are `[METHOD ]/path`:
+
+- No method means every method **except `OPTIONS`**. Limiting or challenging a
+  CORS preflight would break the browser call behind it, so WAF rules on
+  routes and rate limits never apply to one.
+- A trailing `/*` matches everything under a path (`/v1/auth/*` matches
+  `/v1/auth/login`, not `/v1/auth`). Otherwise the match is exact.
+- Matching ignores case, repeated slashes and percent-encoding, so
+  `/V1//auth/%72egister` doesn't slip past.
+
+#### Turning it on
+
+1. Prepare the app: its CORS preflight answer must allow the
+   `x-aws-waf-token` request header (for `challenge`), and anything using the
+   caller's IP address must change (see "What the app sees").
+2. Deploy with `mode: count`. The first deploy takes several minutes longer:
+   it creates the distribution, moves `api.<domain>` to it, waits two minutes
+   for DNS caches to expire, and only then makes API Gateway refuse requests
+   that didn't come through CloudFront.
+3. Watch the counts: the web ACL's sampled requests in the WAF console, its
+   metrics (`AWS/WAFV2`), or `logs`. For a rate limit, look at its
+   `rate-<name>` rule. Alarms stay quiet in this mode, since nothing is blocked.
+4. Switch to `mode: enforce` and deploy.
+
+**To roll back,** set `mode: count`, or remove `waf` and deploy. Removing it
+moves DNS back to API Gateway; a few requests may get a 401 in the seconds
+between that and the route's check being lifted.
+
+#### Over a rate limit
+
+```
+HTTP/1.1 429 Too Many Requests
+Retry-After: 60
+Access-Control-Allow-Origin: <the requesting site origin, if allowed>
+
+{"message":"Too Many Requests"}
+```
+
+WAF counts over a sliding window and takes a little while to notice, so a
+limit is approximate. Everyone behind one address (an office, a mobile
+carrier) shares it, so leave room. Requests blocked by the `managed` or
+`account_creation` groups get WAF's plain 403 instead. It has no CORS headers,
+so a browser reports a network error.
+
+#### The browser challenge
+
+A challenged route needs a token that AWS's script gets by running checks in
+the browser. The site has to load that script and send the token along,
+because the cookie it's kept in doesn't reach another hostname by itself:
+
+```html
+<script src="<integration URL>/challenge.js" defer></script>
+```
+```js
+window.awsWafCookieDomainList = ["example.com"];
+
+const token = await AwsWafIntegration.getToken();
+await fetch("https://api.example.com/v1/auth/register", {
+  method: "POST",
+  headers: { "Content-Type": "application/json", "x-aws-waf-token": token },
+  body: JSON.stringify({ email, password }),
+});
+```
+
+The integration URL is on the WAF console's "Application integration" page, or
+the `ApplicationIntegrationURL` that `aws wafv2 get-web-acl` returns. AWS only
+provides one for a web ACL with a rule group like the `account_creation` one,
+which is why `challenge` requires it.
+
+- **A request without a valid token gets a `202`**, with the header
+  `x-amzn-waf-action: challenge`, and never reaches the app. A 202 looks like
+  success, so check for the header (or for the body you expect).
+- `account_creation` can also answer `405` with `x-amzn-waf-action: captcha`
+  for a suspicious signup. The site can show AWS's CAPTCHA or an error.
+- **Only browsers can pass.** A mobile app or script calling a challenged
+  route is turned away once enforcing. AWS has separate mobile SDKs.
+
+`account_creation` checks signups for leaked credentials, disposable addresses
+and scripted patterns. AWS charges extra for it, and expects to see the page
+with the signup form too. That page is on the site's distribution, which this
+WAF doesn't cover, so watch how it judges real signups in `count` mode before
+relying on it.
+
+#### What the app sees
+
+- `requestContext.http.sourceIp` is now a CloudFront address. The client's is
+  in the `cloudfront-viewer-address` header, as `<ip>:<port>` (an IPv6 address
+  contains colons too, so split at the last one). **Only trust that header
+  with `waf` on**: without it, a client can send whatever it likes.
+- Requests carry `x-origin-verify`, the secret that proves they came through
+  CloudFront. Don't log it.
+
+#### Rotating the origin secret
+
+CloudFormation generates the secret and nothing rotates it by itself. Someone
+who learned it could skip WAF, but not the app's own login or `api.throttle`.
+To replace it, from a cloudbuilder checkout with admin credentials for the
+client's account:
+
+```
+AWS_REGION=us-east-1 STACK=<slug>-api bin/api-rotate-origin-secret.sh
+```
+
+It takes a few minutes and is designed to refuse no requests. Don't deploy the
+API meanwhile. If it fails partway, run it again. Don't change the secret in
+the console: CloudFront wouldn't learn the new value.
 
 ## Database migrations
 
